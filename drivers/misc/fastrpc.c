@@ -21,6 +21,7 @@
 #include <linux/slab.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <uapi/misc/fastrpc.h>
+#include <linux/iommu.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/bits.h>
 #include <linux/compiler.h>
@@ -316,6 +317,8 @@ struct fastrpc_channel_ctx {
 	struct list_head invoke_interrupted_mmaps;
 	bool secure;
 	bool unsigned_support;
+	/* set when remoteproc has an IOMMU; use iommu_map instead of hyp_assign */
+	bool has_iommu;
 	u64 dma_mask;
 	const struct fastrpc_soc_data *soc_data;
 };
@@ -2622,9 +2625,76 @@ static const struct fastrpc_soc_data default_soc_data = {
 	.dma_addr_bits_default = 32,
 };
 
+/* rpmsg device node -> glink-edge -> remoteproc */
+static struct device_node *fastrpc_get_rproc_node(struct device_node *np)
+{
+	struct device_node *edge, *rproc;
+
+	edge = of_get_parent(np);
+	rproc = of_get_parent(edge);
+	of_node_put(edge);
+
+	return rproc;
+}
+
+static int fastrpc_remote_heap_map(struct device *rdev,
+				   struct device_node *rproc_node,
+				   phys_addr_t addr, u64 size)
+{
+	struct platform_device *rproc_pdev;
+	struct iommu_domain *domain;
+	int ret;
+
+	rproc_pdev = of_find_device_by_node(rproc_node);
+	if (!rproc_pdev) {
+		dev_err(rdev, "failed to find remoteproc platform device\n");
+		return -ENODEV;
+	}
+
+	domain = iommu_get_domain_for_dev(&rproc_pdev->dev);
+	if (!domain) {
+		put_device(&rproc_pdev->dev);
+		dev_err(rdev, "no IOMMU domain for remoteproc\n");
+		return -ENODEV;
+	}
+
+	ret = iommu_map(domain, addr, addr, size,
+			IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+	if (ret)
+		dev_err(rdev, "failed to map remote heap phys=%pa size=%#llx err=%d\n",
+			&addr, size, ret);
+
+	put_device(&rproc_pdev->dev);
+	return ret;
+}
+
+static void fastrpc_remote_heap_unmap(struct rpmsg_device *rpdev,
+				      phys_addr_t addr, u64 size)
+{
+	struct device_node *rproc_node;
+	struct platform_device *rproc_pdev;
+	struct iommu_domain *domain;
+
+	rproc_node = fastrpc_get_rproc_node(rpdev->dev.of_node);
+	if (!rproc_node)
+		return;
+
+	rproc_pdev = of_find_device_by_node(rproc_node);
+	of_node_put(rproc_node);
+	if (!rproc_pdev)
+		return;
+
+	domain = iommu_get_domain_for_dev(&rproc_pdev->dev);
+	if (domain)
+		iommu_unmap(domain, addr, size);
+
+	put_device(&rproc_pdev->dev);
+}
+
 static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
 				     struct device *rdev, u32 domain_id)
 {
+	struct device_node *rproc_node;
 	struct resource res;
 	u64 src_perms;
 	int err;
@@ -2653,6 +2723,22 @@ static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
 		cctx->remote_heap_size = resource_size(&res);
 	}
 
+	if (cctx->has_iommu) {
+		if (domain_id != ADSP_DOMAIN_ID)
+			return 0;
+
+		rproc_node = fastrpc_get_rproc_node(rdev->of_node);
+		err = fastrpc_remote_heap_map(rdev, rproc_node,
+					      cctx->remote_heap_addr,
+					      cctx->remote_heap_size);
+		of_node_put(rproc_node);
+		if (err) {
+			cctx->remote_heap_addr = 0;
+			cctx->remote_heap_size = 0;
+		}
+		return err;
+	}
+
 	if (!cctx->vmcount)
 		return 0;
 
@@ -2665,6 +2751,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 {
 	struct device *rdev = &rpdev->dev;
 	struct fastrpc_channel_ctx *data;
+	struct device_node *rproc_node;
 	int i, err, domain_id = -1, vmcount;
 	const char *domain;
 	bool secure_dsp;
@@ -2707,6 +2794,11 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 			data->vmperms[i].perm = QCOM_SCM_PERM_RWX;
 		}
 	}
+
+	rproc_node = fastrpc_get_rproc_node(rdev->of_node);
+	if (rproc_node)
+		data->has_iommu = of_property_present(rproc_node, "iommus");
+	of_node_put(rproc_node);
 
 	err = fastrpc_init_reserved_mem(data, rdev, domain_id);
 	if (err)
@@ -2807,7 +2899,10 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	list_for_each_entry_safe(buf, b, &cctx->invoke_interrupted_mmaps, node)
 		list_del(&buf->node);
 
-	if (cctx->remote_heap_size && cctx->vmcount) {
+	if (cctx->remote_heap_size && cctx->has_iommu) {
+		fastrpc_remote_heap_unmap(rpdev, cctx->remote_heap_addr,
+					  cctx->remote_heap_size);
+	} else if (cctx->remote_heap_size && cctx->vmcount) {
 		u64 src_perms = 0;
 		int err, i;
 		struct qcom_scm_vmperm dst_perms;
