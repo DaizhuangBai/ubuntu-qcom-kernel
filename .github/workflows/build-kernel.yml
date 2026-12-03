@@ -20,12 +20,16 @@
 name: "Build: Canonical Kernel .deb Packages"
 
 on:
-  # Daily build at 15:00 PST (23:00 UTC; GitHub cron runs in UTC). A scheduled run
+  # Daily build at 21:17 UTC, early afternoon Pacific (GitHub cron runs in UTC,
+  # so the local hour shifts with daylight saving). A scheduled run
   # passes no inputs, so it builds resolute-qcom-devel HEAD (the ref default) on
   # the lecore-production runner and uploads the .deb packages to S3 (skip_s3 is
   # unset, so the upload step runs).
+  #
+  # Must finish before the distro nightly resolves kernel packages at 01:00 UTC.
+  # Off the hour because cron on the hour runs late.
   schedule:
-    - cron: "0 23 * * *"
+    - cron: "17 21 * * *"
 
   workflow_dispatch:
     inputs:
