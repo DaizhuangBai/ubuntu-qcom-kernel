@@ -96,8 +96,21 @@ jobs:
       ARCH:    arm64
       FLAVOURS: ${{ inputs.flavours || 'ALL' }}
       DBGSYM:  ${{ github.event_name == 'schedule' && 'true' || (inputs.dbgsym && 'true' || 'false') }}
+      # Only the schedule writes pkg/scheduled/, so whoever resolves the newest
+      # build there gets a scheduled build and never one someone started.
+      S3_LANE: ${{ github.event_name == 'schedule' && 'scheduled' || inputs.s3_prefix || 'temp' }}
 
     steps:
+      # -----------------------------------------------------------------------
+      # 1. Consumers resolve pkg/scheduled/ by recency, so only the schedule
+      #    may write it. Fail in seconds, not after a six hour build.
+      # -----------------------------------------------------------------------
+      - name: Reject reserved S3 lane
+        if: inputs.s3_prefix == 'scheduled'
+        run: |
+          echo "::error::s3_prefix 'scheduled' is reserved for the nightly schedule"
+          exit 1
+
       # -----------------------------------------------------------------------
       # 2. Extract org/repo for S3 upload path
       # -----------------------------------------------------------------------
@@ -447,9 +460,9 @@ jobs:
       # -----------------------------------------------------------------------
       # 9. Upload to S3 (lecore-production runner only)
       #    Skipped when skip_s3 is set (premerge-pr.yml build-only checks).
-      #    Destination prefix is the caller-supplied s3_prefix input, not
-      #    inferred from github.event_name: a reusable workflow inherits the
-      #    caller's original event, so it is never actually "workflow_call".
+      #    Lane comes from S3_LANE: a caller's s3_prefix wins, only the schedule
+      #    falls back. Never key this on event_name == 'workflow_call'; a called
+      #    run inherits the caller's event.
       # -----------------------------------------------------------------------
       - name: Upload kernel .deb packages to S3
         if: inputs.skip_s3 != true && steps.version-suffix.outputs.applied != 'false'
@@ -457,7 +470,7 @@ jobs:
         with:
           s3_bucket: qli-prd-lecore-gh-artifacts
           path: ${{ github.workspace }}/output
-          destination: ${{ env.ORG_NAME }}/pkg/${{ inputs.s3_prefix || 'temp' }}/${{ env.REPO_NAME }}/${{ github.run_id }}-${{ github.run_attempt }}/
+          destination: ${{ env.ORG_NAME }}/pkg/${{ env.S3_LANE }}/${{ env.REPO_NAME }}/${{ github.run_id }}-${{ github.run_attempt }}/
 
       # -----------------------------------------------------------------------
       # 10. Summary
